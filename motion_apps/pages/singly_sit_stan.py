@@ -399,100 +399,57 @@ comparison_df = compare_subject_to_healthy(
 )
  
 # =========================
-# Auto Analysis Side Detection
+# Auto Analysis Side Detection（軸足の判定）
 # =========================
 #
-# Ground truth: the stance (working) leg performs the large knee
-# extension needed to stand up, so its Knee ROM is normally the single
-# most reliable indicator of which side was tested — the free/lifted
-# leg is usually held still (small ROM) or moves in a non-functional
-# way once raised. Summing Hip+Knee+Ankle ROM (the previous approach)
-# let a noisy Hip or Ankle signal on the free leg outweigh a clean
-# Knee signal on the stance leg, which could flip the decision.
-# Knee ROM is therefore used as the primary signal; Hip+Knee+Ankle is
-# only used as a tiebreaker when the Knee ROM difference is small.
-# =========================
- 
-knee_rom_r = (
-    df_phase["knee_angle_r"].max()
-    -
-    df_phase["knee_angle_r"].min()
-)
- 
-knee_rom_l = (
-    df_phase["knee_angle_l"].max()
-    -
-    df_phase["knee_angle_l"].min()
-)
- 
-hip_rom_r = (
-    df_phase["hip_flexion_r"].max()
-    -
-    df_phase["hip_flexion_r"].min()
-)
- 
-hip_rom_l = (
-    df_phase["hip_flexion_l"].max()
-    -
-    df_phase["hip_flexion_l"].min()
-)
- 
-ankle_rom_r = (
-    df_phase["ankle_angle_r"].max()
-    -
-    df_phase["ankle_angle_r"].min()
-)
- 
-ankle_rom_l = (
-    df_phase["ankle_angle_l"].max()
-    -
-    df_phase["ankle_angle_l"].min()
-)
- 
-# -------------------------
-# Majority vote across Hip / Knee / Ankle
+# 以前の方法（ROMの大きい側＝軸足）は、遊脚を持ち上げる動き自体で
+# 遊脚側の股関節・膝のROMが大きくなるため、左右が逆に判定されることがあった。
 #
-# Real data showed that a single noisy joint (often Ankle) can have a
-# much larger ROM on the non-tested leg than either Knee-only or a
-# straight Hip+Knee+Ankle sum can tolerate — e.g. Hip and Knee both
-# pointed to Left as the tested side, but a large Ankle ROM on the
-# Right leg was enough to flip a simple sum in Right's favor. Voting
-# per-joint and taking whichever side wins 2 of 3 joints is robust to
-# exactly this failure mode: one outlier joint can no longer overrule
-# two joints that agree.
+# 新しい方法：立位（Standing）フェーズの「姿勢」で判定する。
+#   ・軸足：体重を支えて立ち上がりきるので、股関節も膝もほぼ伸展位（0°付近）
+#   ・遊脚：前に出す（股関節屈曲）か、後ろで曲げる（膝屈曲）ので、どちらかが大きく曲がる
+# → 股関節屈曲角 + 膝屈曲角 の合計（＝曲がり具合）が小さい側を軸足とする。
+#   遊脚をどちらの形で浮かせていても判定できる。
+# =========================
+
+stand_mask = df_phase["Phase"] == "Standing"
+
+# Standing フレームが少ない場合は、骨盤が最も高い上位20%のフレームで代用
+if stand_mask.sum() < 5:
+    stand_mask = signal_smooth >= signal_smooth.quantile(0.80)
+
+df_stand = df_phase[stand_mask]
+
+def _bend_at_standing(side):
+    """立位での股関節屈曲＋膝屈曲（中央値）。小さいほど伸びている＝軸足らしい。"""
+    return (
+        df_stand[f"hip_flexion_{side}"].median()
+        + df_stand[f"knee_angle_{side}"].median()
+    )
+
+right_bend = _bend_at_standing("r")
+left_bend = _bend_at_standing("l")
+
+auto_side = "Right" if right_bend < left_bend else "Left"
+
+# 左右差が小さいときは自動判定の信頼度が低い
+SIDE_CONFIDENCE_DEG = 10.0
+side_low_confidence = abs(right_bend - left_bend) < SIDE_CONFIDENCE_DEG
+
 # -------------------------
- 
-votes_right = 0
-votes_left = 0
- 
-if hip_rom_r > hip_rom_l:
-    votes_right += 1
-elif hip_rom_l > hip_rom_r:
-    votes_left += 1
- 
-if knee_rom_r > knee_rom_l:
-    votes_right += 1
-elif knee_rom_l > knee_rom_r:
-    votes_left += 1
- 
-if ankle_rom_r > ankle_rom_l:
-    votes_right += 1
-elif ankle_rom_l > ankle_rom_r:
-    votes_left += 1
- 
-right_score = hip_rom_r + knee_rom_r + ankle_rom_r
-left_score = hip_rom_l + knee_rom_l + ankle_rom_l
- 
-if votes_right > votes_left:
-    auto_side = "Right"
-elif votes_left > votes_right:
-    auto_side = "Left"
-else:
-    # Only possible with an exact tie on one joint (rare) — fall back
-    # to the combined Hip+Knee+Ankle ROM.
-    auto_side = "Right" if right_score > left_score else "Left"
- 
-ANALYSIS_SIDE = auto_side
+# 手動で軸足を指定できるようにする（測定者は軸足を知っているので、最終的にはこちらが確実）
+# -------------------------
+side_choice = st.sidebar.radio(
+    t("single_sit_stand.side_select_label"),
+    ["Auto", "Right", "Left"],
+    format_func=lambda x: t(f"single_sit_stand.side_option_{x.lower()}"),
+    key="single_sit_stand_side_choice",
+)
+
+ANALYSIS_SIDE = auto_side if side_choice == "Auto" else side_choice
+
+if side_choice == "Auto" and side_low_confidence:
+    st.warning(t("single_sit_stand.side_low_confidence"))
  
 if ANALYSIS_SIDE == "Right":
     HIP = "hip_flexion_r"
@@ -567,8 +524,8 @@ st.markdown(
 st.caption(
     t(
         "single_sit_stand.side_auto_caption",
-        right=round(right_score, 1),
-        left=round(left_score, 1),
+        right=round(right_bend, 1),
+        left=round(left_bend, 1),
         side=ANALYSIS_SIDE,
     )
 )
