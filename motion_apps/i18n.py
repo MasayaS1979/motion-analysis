@@ -556,8 +556,16 @@ The left-right difference in joint range of motion (ROM), normalized by the larg
 # =========================================================================
 TRANSLATIONS.update({
     "single_sit_stand.side_auto_caption": {
-        "ja": "Right合計ROM={right} / Left合計ROM={left} を比較し、運動量の大きい側を自動的に「{side}」データとして判定しています。",
-        "en": "Comparing total ROM (Right={right} / Left={left}), the side with the greater range of motion is automatically selected as the \"{side}\" data.",
+        "ja": "立位での股関節屈曲＋膝屈曲（Right={right}° / Left={left}°）を比較し、より伸びている側を軸足「{side}」と判定しています。",
+        "en": "Comparing hip + knee flexion at standing (Right={right}° / Left={left}°), the more extended side is selected as the stance leg \"{side}\".",
+    },
+    "single_sit_stand.side_select_label": {"ja": "軸足（解析側）", "en": "Stance leg (analysis side)"},
+    "single_sit_stand.side_option_auto": {"ja": "自動判定", "en": "Auto-detect"},
+    "single_sit_stand.side_option_right": {"ja": "右", "en": "Right"},
+    "single_sit_stand.side_option_left": {"ja": "左", "en": "Left"},
+    "single_sit_stand.side_low_confidence": {
+        "ja": "左右の差が小さく、軸足の自動判定の信頼度が低くなっています。サイドバーで軸足を手動で選んでください。",
+        "en": "The left/right difference is small, so the automatic stance-leg detection is unreliable. Please select the stance leg manually in the sidebar.",
     },
     "single_sit_stand.analyzed_side_label": {"ja": "解析対象側", "en": "Analyzed Side"},
     "single_sit_stand.phase_caption": {
