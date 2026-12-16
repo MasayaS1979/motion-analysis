@@ -14,7 +14,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-from reportlab.platypus import Image
+from reportlab.platypus import Image, KeepTogether
 from reportlab.lib.enums import TA_CENTER
 from xml.sax.saxutils import escape
 from squat_auto_comment import (
@@ -24,14 +24,18 @@ from squat_auto_comment import (
 )
 from snowflake_store import render_save_section
 
-pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
-pdfmetrics.registerFontFamily(
-    "HeiseiKakuGo-W5",
-    normal="HeiseiKakuGo-W5",
-    bold="HeiseiKakuGo-W5",
-    italic="HeiseiKakuGo-W5",
-    boldItalic="HeiseiKakuGo-W5"
+from pdf_fonts import register_jp_font
+from squat_phase import (
+    FS, PHASE_ORDER, STATIC_PHASES, JOINT_VARS, COMPENSATION_VARS,
+    detect_squat_phases, compute_rep_phase_stats, compute_phase_summary,
+    standing_baseline, joint_excursion, max_deviation, asym_pct, per_rep_table,
 )
+
+# 日本語フォント（TrueTypeを埋め込み。見つからない場合のみ非埋め込みのCIDフォント）
+FONT_JP = register_jp_font()
+
+# 左右差(%)を評価する最小ROM（°）。小さな動きの%は誤差で過大になるため除外する
+ASYM_MIN_ROM = 5.0
 def fig_to_rl_image(fig, width_cm=16):
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
@@ -132,206 +136,56 @@ if uploaded_file is None:
 # =========================
  
 df = pd.read_excel(uploaded_file, header=10)
- 
-signal = df["pelvis_ty"]
- 
-signal_smooth = (
-    signal
-    .rolling(window=5, center=True)
-    .mean()
-    .bfill()
-    .ffill()
+df = df.reset_index(drop=True)
+
+# -------------------------
+# 反復（rep）ごとの位相検出
+#   1) 骨盤の高さが立位〜最下点の50%より深い区間 = 1回の反復
+#   2) 立位から5%沈んだ時点 = 下降開始、5%以内に戻った時点 = 上昇完了
+#   3) その反復の最下点から5%以内 = Bottom
+# しきい値は squat_phase.PHASE_PARAMS で調整できます。
+# -------------------------
+phases, rep_ids, reps, signal_smooth, phase_info = detect_squat_phases(
+    df["pelvis_ty"], fs=FS
 )
- 
-velocity = signal_smooth.diff()
- 
-pelvis_min = signal_smooth.min()
-pelvis_max = signal_smooth.max()
-pelvis_range = pelvis_max - pelvis_min
- 
-phase_order = [
-    "Standing",
-    "Descending",
-    "Bottom",
-    "Ascending"
-]
- 
-display_phase_order = [
-    "Standing",
-    "Descending",
-    "Bottom",
-    "Ascending"
-]
- 
-# -------------------------
-# Bottom / Standing Event
-# (for plot markers / event metrics only)
-# -------------------------
- 
-bottom_idx = signal_smooth.idxmin()
- 
-standing_idx = (
-    signal_smooth.iloc[bottom_idx:]
-    .idxmax()
-)
- 
-velocity_threshold = 0.002
- 
-bottom_threshold = pelvis_min + pelvis_range * 0.25
-standing_threshold = pelvis_max - pelvis_range * 0.15
- 
-phases = []
- 
-for p, v in zip(signal_smooth, velocity):
- 
-    if pd.isna(v):
-        phase = "Standing"
- 
-    # Bottom：最下点付近 かつ 速度がほぼゼロ（静止）の場合のみ
-    # → まだ動いている区間はここに含めない
-    elif p <= bottom_threshold and abs(v) < velocity_threshold:
-        phase = "Bottom"
- 
-    # Standing：最高点付近 かつ 速度がほぼゼロ（静止）の場合のみ
-    # → Ascending/Descending の通過点をStandingに含めない
-    elif p >= standing_threshold and abs(v) < velocity_threshold:
-        phase = "Standing"
- 
-    # まだ動いている場合は、位置に関係なく速度方向で判定
-    elif v < -velocity_threshold:
-        phase = "Descending"
- 
-    elif v > velocity_threshold:
-        phase = "Ascending"
- 
-    else:
-        phase = (
-            phases[-1]
-            if len(phases) > 0
-            else "Standing"
-        )
- 
-    phases.append(phase)
- 
-# -------------------------
-# Keep only the single contiguous cluster of Bottom / Standing
-# that is nearest to the detected event (bottom_idx / standing_idx).
-#
-# The position+velocity classification above can label more than one
-# separated "quiet" cluster as Bottom or Standing (e.g. a brief stall
-# partway through the motion, or noise near the threshold boundary).
-# Averaging max/min ROM across two unrelated quiet clusters inflates
-# Bottom_ROM / Standing_ROM well beyond what a single steady posture
-# would produce — which then feeds directly into the Right_ROM /
-# Left_ROM values shown in Symmetry Analysis. Here we keep only the
-# run that contains (or is closest to) the true event frame, and fold
-# every other same-label run back into whatever phase preceded it.
-# -------------------------
- 
-def keep_nearest_cluster(phase_list, target_label, target_idx):
 
-    phase_list = list(phase_list)
-
-    runs = []
-    run_start = None
-
-    for i, p in enumerate(phase_list):
-
-        if p == target_label:
-
-            if run_start is None:
-                run_start = i
-
-        else:
-
-            if run_start is not None:
-                runs.append((run_start, i - 1))
-                run_start = None
-
-    if run_start is not None:
-        runs.append((run_start, len(phase_list) - 1))
-
-    if len(runs) <= 1:
-        return phase_list
-
-    def distance_to_target(run):
-
-        start, end = run
-
-        if start <= target_idx <= end:
-            return 0
-
-        return min(
-            abs(target_idx - start),
-            abs(target_idx - end)
-        )
-
-    keep_run = min(runs, key=distance_to_target)
-
-    for start, end in runs:
-
-        if (start, end) == keep_run:
-            continue
-
-        # 直前のフェーズに畳み込む。ただしstart==0（試技の一番最初から
-        # このラベルが始まっている場合）は"直前"が無いので、代わりに
-        # 直後のフェーズ（このクラスタの終わりの次のフレーム）に畳み込む。
-        if start > 0:
-            fallback_label = phase_list[start - 1]
-        elif end + 1 < len(phase_list):
-            fallback_label = phase_list[end + 1]
-        else:
-            fallback_label = target_label  # 全フレームがこのラベルの極端なケース
-
-        for i in range(start, end + 1):
-            phase_list[i] = fallback_label
-
-    return phase_list
- 
-phases = keep_nearest_cluster(phases, "Bottom", bottom_idx)
-phases = keep_nearest_cluster(phases, "Standing", standing_idx)
- 
 df["Phase"] = phases
- 
+df["Rep"] = rep_ids
 df_phase = df.copy()
+
+n_reps = len(reps)
+pelvis_min = phase_info["low"]
+pelvis_max = phase_info["stand_level"]
+pelvis_range = phase_info["range"]
+
+phase_order = list(PHASE_ORDER)
+display_phase_order = list(PHASE_ORDER)
+
+# プロット用イベント：最も深くしゃがんだ反復の最下点と、その反復の立位復帰
+if reps:
+    deepest_rep = min(reps, key=lambda r: signal_smooth.iloc[r["bottom"]])
+    bottom_idx = int(deepest_rep["bottom"])
+    standing_idx = int(deepest_rep["ascent_end"])
+else:
+    bottom_idx = int(signal_smooth.idxmin())
+    standing_idx = int(signal_smooth.iloc[bottom_idx:].idxmax())
+    st.warning(
+        "スクワットの反復を検出できませんでした（骨盤の上下動が小さすぎる可能性があります）。"
+        " / No squat repetitions were detected."
+    )
 
 # =========================
 # Phase Summary
+#   Standing は全立位フレームから、Descending / Bottom / Ascending は
+#   反復ごとに計算してから反復間で平均（複数回の動作を混ぜない）
 # =========================
-numeric_columns = df_phase.select_dtypes(include=np.number).columns
- 
-summary_rows = []
- 
-for variable in numeric_columns:
- 
-    row = {"Variable": variable}
- 
-    for phase in display_phase_order:
- 
-        phase_df = df_phase[df_phase["Phase"] == phase]
- 
-        if len(phase_df) > 0:
- 
-            row[f"{phase}_Min"] = round(phase_df[variable].min(), 4)
-            row[f"{phase}_Max"] = round(phase_df[variable].max(), 4)
-            row[f"{phase}_Mean"] = round(phase_df[variable].mean(), 4)
-            row[f"{phase}_Std"] = round(phase_df[variable].std(), 4)
-            row[f"{phase}_ROM"] = round(
-                phase_df[variable].max() - phase_df[variable].min(),
-                4
-            )
- 
-        else:
- 
-            row[f"{phase}_Min"] = np.nan
-            row[f"{phase}_Max"] = np.nan
-            row[f"{phase}_Mean"] = np.nan
-            row[f"{phase}_Std"] = np.nan
-            row[f"{phase}_ROM"] = np.nan
- 
-    summary_rows.append(row)
- 
-phase_summary_df = pd.DataFrame(summary_rows)
+numeric_columns = [
+    c for c in df_phase.select_dtypes(include=np.number).columns if c != "Rep"
+]
+
+rep_phase_df = compute_rep_phase_stats(df_phase, numeric_columns, fs=FS)
+phase_summary_df = compute_phase_summary(rep_phase_df, numeric_columns, display_phase_order)
+rep_summary_df = per_rep_table(df_phase, reps, fs=FS)
  
 # =========================
 # Healthy ROM
@@ -364,67 +218,61 @@ healthy_rom_df = pd.DataFrame([
 ])
  
 def calculate_subject_rom(df):
- 
+    """関節：立位平均からのピーク（可動量）
+    体幹・骨盤：立位平均からの最大偏位（絶対値）"""
+
     rom_dict = {}
- 
+
     for variable in HEALTHY_ROM.keys():
- 
-        if variable in df.columns:
- 
-            rom_dict[variable] = (
-                df[variable].max()
-                -
-                df[variable].min()
-            )
- 
+
+        if variable not in df.columns:
+            continue
+
+        if variable in JOINT_VARS:
+            rom_dict[variable] = joint_excursion(df, variable, FS)
+        else:
+            rom_dict[variable] = max_deviation(df, variable, FS)
+
     return rom_dict
- 
+
 def compare_subject_to_healthy(
     df_subject,
     healthy_rom_df
 ):
- 
+
     subject_roms = calculate_subject_rom(df_subject)
- 
+
     results = []
- 
+
     for variable, subject_rom in subject_roms.items():
- 
+
         healthy_row = healthy_rom_df[
             healthy_rom_df["Variable"] == variable
         ]
- 
+
         if len(healthy_row) == 0:
             continue
- 
+
         healthy_min = healthy_row["Min"].iloc[0]
         healthy_max = healthy_row["Max"].iloc[0]
- 
-        healthy_mid = (
-            healthy_min + healthy_max
-        ) / 2
- 
-        difference_percent = (
-            (subject_rom - healthy_mid)
-            / healthy_mid
-            * 100
-        )
- 
-        is_outside = not (
-            healthy_min
-            <= subject_rom
-            <= healthy_max
-        )
- 
+
+        # 範囲外の量（°）：下限未満はマイナス、上限超はプラス、範囲内は0
+        if subject_rom < healthy_min:
+            deviation = subject_rom - healthy_min
+        elif subject_rom > healthy_max:
+            deviation = subject_rom - healthy_max
+        else:
+            deviation = 0.0
+
         results.append({
             "Variable": variable,
             "Subject_ROM": round(subject_rom, 2),
             "Healthy_Min": healthy_min,
             "Healthy_Max": healthy_max,
-            "ROM_Difference_%": round(difference_percent, 2),
-            "Out_of_Range": is_outside
+            "Deviation_deg": round(deviation, 2),
+            "Out_of_Range": deviation != 0.0
         })
- 
+
     return pd.DataFrame(results)
  
 comparison_df = compare_subject_to_healthy(
@@ -435,6 +283,41 @@ comparison_df = compare_subject_to_healthy(
 squat_details = analyze_squat_details(
     df_phase, phase_summary_df, comparison_df, phase_order
 )
+
+# =========================
+# 立位ベースライン・可動量・代償・左右差（全タブ共通）
+# =========================
+standing_baselines = {
+    v: standing_baseline(df_phase, v, FS)
+    for v in JOINT_VARS + COMPENSATION_VARS if v in df_phase.columns
+}
+
+joint_excursions = {
+    v: joint_excursion(df_phase, v, FS)
+    for v in JOINT_VARS if v in df_phase.columns
+}
+
+# 体幹・骨盤の代償 = 立位平均からの最大偏位（°）
+lumbar_compensation = round(max_deviation(df_phase, "lumbar_extension", FS), 1)
+pelvic_compensation = round(max_deviation(df_phase, "pelvis_tilt", FS), 1)
+pelvic_rotation_rom = round(max_deviation(df_phase, "pelvis_rotation", FS), 1)
+
+JOINT_PAIRS = {
+    "Hip": ("hip_flexion_r", "hip_flexion_l"),
+    "Knee": ("knee_angle_r", "knee_angle_l"),
+    "Ankle": ("ankle_angle_r", "ankle_angle_l"),
+}
+
+# 試技全体の左右差（%）＝ 左右の可動量の差 / 大きい方
+asymmetry_results = {
+    joint: asym_pct(joint_excursions[r], joint_excursions[l], ASYM_MIN_ROM)
+    for joint, (r, l) in JOINT_PAIRS.items()
+}
+
+# Snowflake 保存用（左右平均の可動量）
+hip_rom = float(np.mean([joint_excursions["hip_flexion_r"], joint_excursions["hip_flexion_l"]]))
+knee_rom = float(np.mean([joint_excursions["knee_angle_r"], joint_excursions["knee_angle_l"]]))
+ankle_rom = float(np.mean([joint_excursions["ankle_angle_r"], joint_excursions["ankle_angle_l"]]))
  
 # =========================
 # Tabs
@@ -573,9 +456,8 @@ with tab1:
         )
  
     st.caption(
-        "※ Bottom / Standing の数値は動画・計測データの「フレーム番号」です。"
-        "サンプリング周波数60Hzの場合、フレーム番号 ÷ 60 で経過秒数に換算できます"
-        "（例：Bottom = 90 → 90 ÷ 60 = 1.5秒）。"
+        f"検出した反復回数: {n_reps} 回。Bottom / Standing は最も深くしゃがんだ反復の"
+        "最下点と立位復帰のフレーム番号です（60Hzの場合、フレーム番号 ÷ 60 = 秒）。"
     )
  
     # ==========================================================
@@ -989,32 +871,25 @@ with tab3:
         rom_difference = []
  
         for phase in phase_order:
- 
+
             right_rom = right_df[f"{phase}_ROM"].iloc[0]
             left_rom = left_df[f"{phase}_ROM"].iloc[0]
- 
-            if max(right_rom, left_rom) == 0:
- 
-                asymmetry = 0
- 
-            else:
- 
-                asymmetry = (
-                    abs(right_rom - left_rom)
-                    / max(right_rom, left_rom)
-                    * 100
-                )
- 
+
+            # ROMが5°未満の局面は%が過大になるため評価しない（NaN）
+            asymmetry = asym_pct(right_rom, left_rom, ASYM_MIN_ROM)
+
             rom_difference.append(asymmetry)
- 
+
             symmetry_results.append({
- 
+
                 "Phase": phase,
- 
+
                 "Right_ROM": round(right_rom, 2),
                 "Left_ROM": round(left_rom, 2),
-                "Asymmetry_%": round(asymmetry, 2)
- 
+                "Asymmetry_%": (
+                    round(asymmetry, 2) if pd.notna(asymmetry) else "— (ROM<5°)"
+                )
+
             })
  
         symmetry_df = pd.DataFrame(symmetry_results)
@@ -1092,11 +967,12 @@ with tab3:
  
         with col1:
  
-            st.metric("Maximum Asymmetry", f"{max(rom_difference):.1f}%")
+            valid_asym = [a for a in rom_difference if pd.notna(a)]
+            st.metric("Maximum Asymmetry", f"{max(valid_asym):.1f}%" if valid_asym else "—")
  
         with col2:
  
-            st.metric("Average Asymmetry", f"{np.mean(rom_difference):.1f}%")
+            st.metric("Average Asymmetry", f"{np.mean(valid_asym):.1f}%" if valid_asym else "—")
  
         # =========================
         # Bar Plot
@@ -1119,7 +995,7 @@ with tab3:
  
         ax.bar(
             symmetry_df["Phase"],
-            symmetry_df["Asymmetry_%"],
+            [a if pd.notna(a) else 0 for a in rom_difference],
             color="royalblue"
         )
  
@@ -1146,7 +1022,7 @@ with tab3:
  
     st.caption(t("common.healthy_rom_caption"))
  
-    st.caption(t("common.difference_pct_caption"))
+    st.caption(t("squat.deviation_caption"))
  
     fig = go.Figure(
  
@@ -1235,13 +1111,13 @@ with tab3:
  
     ax.bar(
         comparison_df["Variable"],
-        comparison_df["ROM_Difference_%"],
+        comparison_df["Deviation_deg"],
         color=bar_colors
     )
  
     ax.axhline(0, linestyle="--", color="white")
  
-    ax.set_ylabel("Difference (%)")
+    ax.set_ylabel("Outside reference range (deg)")
     ax.set_title("Healthy ROM Comparison")
  
     plt.xticks(rotation=45, color="white")
@@ -1255,10 +1131,11 @@ with tab4:
  
     findings = []
  
-    if max(rom_difference) > 15:
-        findings.append(
-            "Squat knee ROM asymmetry exceeds 15%."
-        )
+    for joint_name, asym_value in asymmetry_results.items():
+        if pd.notna(asym_value) and asym_value > 15:
+            findings.append(
+                f"Squat {joint_name.lower()} excursion asymmetry exceeds 15% ({asym_value:.1f}%)."
+            )
  
     for _, row in comparison_df.iterrows():
  
@@ -1350,30 +1227,8 @@ with tab6:
     max_ankle_flexion_r = df_phase["ankle_angle_r"].max()
     max_ankle_flexion_l = df_phase["ankle_angle_l"].max()
  
-    lumbar_compensation = round(
-        df_phase["lumbar_extension"].max()
-        -
-        df_phase["lumbar_extension"].min(),
-        1
-    )
- 
-    pelvic_compensation = round(
-        abs(
-            df_phase["pelvis_tilt"].max()
-            -
-            df_phase["pelvis_tilt"].min()
-        ),
-        1
-    )
- 
-    pelvic_rotation_rom = round(
-        abs(
-            df_phase["pelvis_rotation"].max()
-            -
-            df_phase["pelvis_rotation"].min()
-        ),
-        1
-    )
+    # lumbar_compensation / pelvic_compensation / pelvic_rotation_rom は
+    # ファイル冒頭で「立位平均からの最大偏位」として計算済み
  
     st.subheader("Key Metrics")
  
@@ -1683,63 +1538,53 @@ with tab6:
  
         st.markdown(t("squat.joint_rom_content"))
  
-    rom_joints = {
- 
-        "Hip": "hip_flexion_r",
- 
-        "Knee": "knee_angle_r",
- 
-        "Ankle": "ankle_angle_r"
- 
-    }
- 
-    rom_values = []
- 
-    for variable in rom_joints.values():
- 
-        rom = (
-            df_phase[variable].max()
-            -
-            df_phase[variable].min()
-        )
- 
-        rom_values.append(round(rom, 1))
- 
+    x_pos = np.arange(len(JOINT_PAIRS))
+    bar_w = 0.38
+    rom_r_values = [round(joint_excursions[r], 1) for r, _ in JOINT_PAIRS.values()]
+    rom_l_values = [round(joint_excursions[l], 1) for _, l in JOINT_PAIRS.values()]
+
     fig, ax = plt.subplots(
         figsize=(8, 4),
         facecolor="black"
     )
- 
+
     ax.set_facecolor("black")
- 
+
     ax.tick_params(colors="white")
     ax.xaxis.label.set_color("white")
     ax.yaxis.label.set_color("white")
     ax.title.set_color("white")
- 
+
     for spine in ax.spines.values():
         spine.set_color("white")
- 
+
     ax.grid(color="white", alpha=0.25, axis="y")
- 
-    bars = ax.bar(
-        list(rom_joints.keys()),
-        rom_values
-    )
- 
-    for bar, value in zip(bars, rom_values):
- 
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            value,
-            f"{value:.1f}°",
-            ha="center",
-            va="bottom",
-            color="white"
-        )
- 
-    ax.set_ylabel("ROM (deg)")
-    ax.set_title("Squat Joint ROM")
+
+    bars_r = ax.bar(x_pos - bar_w / 2, rom_r_values, bar_w, label="Right")
+    bars_l = ax.bar(x_pos + bar_w / 2, rom_l_values, bar_w, label="Left")
+
+    for bars, values in ((bars_r, rom_r_values), (bars_l, rom_l_values)):
+        for bar, value in zip(bars, values):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                value,
+                f"{value:.1f}°",
+                ha="center",
+                va="bottom",
+                color="white",
+                fontsize=9
+            )
+
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(list(JOINT_PAIRS.keys()))
+    ax.set_ylabel("Excursion from standing (deg)")
+    ax.set_title("Squat Joint Excursion (peak − standing baseline)")
+
+    rom_legend = ax.legend()
+    rom_legend.get_frame().set_facecolor("black")
+    rom_legend.get_frame().set_edgecolor("white")
+    for text in rom_legend.get_texts():
+        text.set_color("white")
  
     st.pyplot(fig)
  
@@ -1761,62 +1606,37 @@ with tab6:
  
     }
  
-    asymmetry_results = {}
- 
-    for joint_name, (right_var, left_var) in asymmetry_joints.items():
- 
-        right_rom = (
-            df_phase[right_var].max()
-            -
-            df_phase[right_var].min()
-        )
- 
-        left_rom = (
-            df_phase[left_var].max()
-            -
-            df_phase[left_var].min()
-        )
- 
-        if max(right_rom, left_rom) == 0:
- 
-            asymmetry = 0
- 
-        else:
- 
-            asymmetry = (
-                abs(right_rom - left_rom)
-                / max(right_rom, left_rom)
-                * 100
-            )
- 
-        asymmetry_results[joint_name] = round(asymmetry, 2)
- 
+    # asymmetry_results はファイル冒頭で計算済み（立位からの可動量の左右差）
+    asym_plot_values = [
+        v if pd.notna(v) else 0 for v in asymmetry_results.values()
+    ]
+
     fig, ax = plt.subplots(
         figsize=(8, 4),
         facecolor="black"
     )
- 
+
     ax.set_facecolor("black")
- 
+
     ax.tick_params(colors="white")
     ax.title.set_color("white")
- 
+
     for spine in ax.spines.values():
         spine.set_color("white")
- 
+
     ax.grid(color="white", alpha=0.25, axis="y")
- 
+
     bars = ax.bar(
         list(asymmetry_results.keys()),
-        list(asymmetry_results.values())
+        asym_plot_values
     )
- 
+
     for bar, value in zip(bars, asymmetry_results.values()):
- 
+
         ax.text(
             bar.get_x() + bar.get_width() / 2,
-            value,
-            f"{value:.1f}%",
+            value if pd.notna(value) else 0,
+            f"{value:.1f}%" if pd.notna(value) else "n/a",
             ha="center",
             va="bottom",
             color="white"
@@ -1856,12 +1676,18 @@ with tab7:
 
     squat_depth = pelvis_max - pelvis_min
 
-    standing_std = df_phase.loc[df_phase["Phase"] == "Standing", "pelvis_list"].std()
-    bottom_std = df_phase.loc[df_phase["Phase"] == "Bottom", "pelvis_list"].std()
-    pelvis_stability = np.nanmean([standing_std, bottom_std])
+    # 骨盤の安定性：立位・最下点での骨盤側方傾斜（pelvis_list）の標準偏差（最下点は反復間平均）
+    pelvis_list_row = phase_summary_df[phase_summary_df["Variable"] == "pelvis_list"]
+    if len(pelvis_list_row):
+        pelvis_stability = float(np.nanmean([
+            pelvis_list_row["Standing_Std"].iloc[0],
+            pelvis_list_row["Bottom_Std"].iloc[0],
+        ]))
+    else:
+        pelvis_stability = np.nan
 
-    standing_baseline = df_phase.loc[df_phase["Phase"] == "Standing", "lumbar_extension"].mean()
-    trunk_compensation = (df_phase["lumbar_extension"] - standing_baseline).abs().max()
+    # 腰椎の代償 = 立位平均からの最大偏位（主要指標の「腰椎代償」と同じ値）
+    trunk_compensation = lumbar_compensation
 
     hip_asymmetry = asymmetry_results["Hip"]
 
@@ -1869,37 +1695,40 @@ with tab7:
 
     ankle_asymmetry = asymmetry_results["Ankle"]
 
+    def _fmt_feature(value, digits):
+        return f"{value:.{digits}f}" if pd.notna(value) else "—"
+
     feature_df = pd.DataFrame({
 
         "Feature": [
 
-            "Squat Depth",
+            "Squat Depth (m)",
 
-            "Pelvic Stability",
+            "Pelvic Stability (obliquity SD, °)",
 
-            "Lumbar Compensation",
+            "Lumbar Compensation (max dev. from standing, °)",
 
-            "Hip Asymmetry",
+            "Hip Asymmetry (%)",
 
-            "Knee Asymmetry",
+            "Knee Asymmetry (%)",
 
-            "Ankle Asymmetry"
+            "Ankle Asymmetry (%)"
 
         ],
 
         "Value": [
 
-            round(squat_depth, 3),
+            _fmt_feature(squat_depth, 3),
 
-            round(pelvis_stability, 2),
+            _fmt_feature(pelvis_stability, 2),
 
-            round(trunk_compensation, 2),
+            _fmt_feature(trunk_compensation, 1),
 
-            round(hip_asymmetry, 2),
+            _fmt_feature(hip_asymmetry, 1),
 
-            round(knee_asymmetry, 2),
+            _fmt_feature(knee_asymmetry, 1),
 
-            round(ankle_asymmetry, 2)
+            _fmt_feature(ankle_asymmetry, 1)
 
         ]
     })
@@ -1974,17 +1803,14 @@ with tab7:
     # Movement Score
     # =========================
 
-    overall_asymmetry = (
-        hip_asymmetry
-        +
-        knee_asymmetry
-        +
-        ankle_asymmetry
-    ) / 3
+    # NaN（動きが小さく左右差を評価できない関節）は0%として扱う
+    overall_asymmetry = float(np.mean(np.nan_to_num(
+        [hip_asymmetry, knee_asymmetry, ankle_asymmetry], nan=0.0
+    )))
 
     symmetry_score = max(0, min(100, 100 - overall_asymmetry))
 
-    stability_score = max(0, min(100, 100 - pelvis_stability * 10))
+    stability_score = max(0, min(100, 100 - np.nan_to_num(pelvis_stability, nan=0.0) * 10))
 
     compensation_score = max(0, min(100, 100 - trunk_compensation * 2))
 
@@ -2261,6 +2087,12 @@ with tab8:
         exam_date = st.text_input(UL["exam_date"], value="")
     with col3:
         examiner_name = st.text_input(UL["examiner"], value="")
+    if not (subject_name.strip() and exam_date.strip() and examiner_name.strip()):
+        st.warning(
+            "対象者名・測定日・検者が未入力の項目があります（PDFには「-」と表示されます）。"
+            if lang_code == "ja" else
+            "Subject name, exam date or examiner is empty (it will appear as '-' in the PDF)."
+        )
     st.markdown(f"#### {UL['comment_heading']}")
     if "squat_clinical_comment" not in st.session_state:
         st.session_state["squat_clinical_comment"] = ""
@@ -2279,40 +2111,58 @@ with tab8:
             "ja": {
                 "title": "Squat Analysis 臨床レポート",
                 "subject_info": "対象者名: {name} ｜ 測定日: {date} ｜ 検者: {examiner}",
-                "event_info": "Bottom フレーム: {b} ／ Standing フレーム: {s}",
+                "event_info": "検出した反復回数: {n} 回 ｜ 最深反復の最下点: {b:.2f} 秒 ／ 立位復帰: {s:.2f} 秒",
                 "phase_detection_heading": "スクワット位相検出",
-                "phase_plot_title": "位相検出プロット",
-                "xlabel_frame": "フレーム",
-                "ylabel_pelvis": "骨盤垂直位置 (m)",
                 "key_metrics_heading": "主要指標",
                 "metric_col": "指標", "right_col": "右", "left_col": "左",
-                "max_hip": "最大股関節屈曲 (°)",
-                "max_knee": "最大膝関節屈曲 (°)",
-                "max_ankle": "最大足関節背屈 (°)",
-                "compensation_line": "腰椎代償: {l:.1f}°　骨盤代償: {p:.1f}°　骨盤回旋: {r:.1f}°",
-                "joint_rom_heading": "関節可動域サマリー（試技全体）",
-                "joint_col": "関節", "rom_col": "可動域 (°)",
-                "phase_stats_heading": "フェーズ別統計（Min/Max/Mean/Std/ROM）",
+                "max_hip": "股関節屈曲：最大角度 (°)",
+                "base_hip": "股関節屈曲：立位時の角度 (°)",
+                "exc_hip": "股関節屈曲：立位からの可動量 (°)",
+                "max_knee": "膝関節屈曲：最大角度 (°)",
+                "base_knee": "膝関節屈曲：立位時の角度 (°)",
+                "exc_knee": "膝関節屈曲：立位からの可動量 (°)",
+                "max_ankle": "足関節背屈：最大角度 (°)",
+                "base_ankle": "足関節背屈：立位時の角度 (°)",
+                "exc_ankle": "足関節背屈：立位からの可動量 (°)",
+                "key_metrics_note": "※ 最大角度＝全反復中の最大値。立位時の角度＝立位フレームの平均。可動量＝最大角度−立位時の角度。",
+                "compensation_line": "体幹・骨盤の代償（立位からの最大偏位）　腰椎伸展: {l:.1f}°　骨盤前後傾: {p:.1f}°　骨盤回旋: {r:.1f}°",
+                "joint_rom_heading": "関節可動量サマリー（立位からの可動量）",
+                "joint_col": "関節", "asym_col": "左右差(%)",
+                "timeseries_heading": "関節角度の時系列（位相を色分け）",
+                "phase_stats_heading": "フェーズ別統計",
+                "phase_stats_note": "※ 下降・最下点・上昇は反復ごとに算出し、{n}回の平均を表示。立位は全立位フレームから算出。",
                 "phase_label": "フェーズ",
+                "duration_label": "所要時間",
                 "ps_variable_col": "項目",
                 "ps_min_col": "最小",
                 "ps_max_col": "最大",
                 "ps_mean_col": "平均",
                 "ps_std_col": "標準偏差",
                 "ps_rom_col": "ROM (°)",
-                "symmetry_heading": "左右対称性分析",
-                "phase_col": "フェーズ", "right_rom_col": "右ROM", "left_rom_col": "左ROM", "asym_col": "非対称性(%)",
-                "max_avg_label": "{joint}　(最大: {mx:.1f}% / 平均: {avg:.1f}%)",
-                "asym_by_phase_title": "{joint} フェーズ別ROM非対称性",
-                "threshold_label": "15%しきい値",
+                "ps_start_col": "開始角度",
+                "ps_end_col": "終了角度",
+                "ps_vel_col": "最大角速度 (°/s)",
+                "rep_heading": "反復ごとの比較",
+                "rep_cols": ["反復", "下降(s)", "最下点(s)", "上昇(s)", "深さ(cm)",
+                             "股R(°)", "股L(°)", "膝R(°)", "膝L(°)", "腰椎偏位(°)"],
+                "rep_mean_sd": "平均±SD",
+                "rep_note": "※ 股・膝は各反復のピーク角度。腰椎偏位は立位平均からの最大偏位。",
+                "symmetry_heading": "左右対称性分析（フェーズ別ROM）",
+                "phase_col": "フェーズ", "right_rom_col": "右ROM", "left_rom_col": "左ROM", "asym_pct_col": "非対称性(%)",
+                "max_avg_label": "{joint}　(最大: {mx} / 平均: {avg})",
+                "asym_na": "—（ROM<5°）",
+                "asym_note": "※ 非対称性(%)＝|右−左| / 大きい方 × 100。左右ともROMが5°未満の局面は、%が過大になるため評価対象外。",
                 "healthy_rom_heading": "健常可動域比較",
-                "difference_pct_label": "差分 (%)",
+                "hr_cols": ["項目", "測定値(°)", "基準下限", "基準上限", "範囲外の量(°)", "範囲外"],
+                "yes": "あり",
+                "healthy_note": "※ 関節＝立位からの可動量、体幹・骨盤＝立位からの最大偏位。体幹・骨盤の基準（0–10°）は暫定値です。",
                 "clinical_findings_heading": "臨床所見",
                 "no_findings": "重大な異常所見は検出されませんでした。",
-                "asym_finding": "{joint}の可動域非対称性が15%を超えています（{v:.1f}%）。",
-                "range_finding": "{var} の可動域が健常範囲外です。",
+                "asym_finding": "{joint}の可動量の左右差が15%を超えています（{v:.1f}%）。",
+                "range_finding": "{var}: {v:.1f}° — 基準範囲より {d:.1f}° {dir}。",
+                "below": "小さい", "above": "大きい",
                 "clinical_impression_heading": "Clinical Impression（総合評価）",
-                "no_comment": "(記入なし)",
+                "auto_draft_prefix": "【自動生成の下書き・検者未確認】",
                 "movement_score_heading": "動作スコア",
                 "overall_score_label": "総合スコア: {s} / 100",
                 "feature_col": "特徴量", "value_col": "値",
@@ -2320,40 +2170,58 @@ with tab8:
             "en": {
                 "title": "Squat Analysis Clinical Report",
                 "subject_info": "Subject: {name}  |  Exam Date: {date}  |  Examiner: {examiner}",
-                "event_info": "Bottom frame: {b} / Standing frame: {s}",
+                "event_info": "Repetitions detected: {n}  |  Deepest rep bottom: {b:.2f} s / back to standing: {s:.2f} s",
                 "phase_detection_heading": "Squat Phase Detection",
-                "phase_plot_title": "Phase Detection Plot",
-                "xlabel_frame": "Frame",
-                "ylabel_pelvis": "Pelvis Vertical Position (m)",
                 "key_metrics_heading": "Key Metrics",
                 "metric_col": "Metric", "right_col": "Right", "left_col": "Left",
-                "max_hip": "Max Hip Flexion (°)",
-                "max_knee": "Max Knee Flexion (°)",
-                "max_ankle": "Max Ankle Dorsiflexion (°)",
-                "compensation_line": "Lumbar Compensation: {l:.1f}°  Pelvic Compensation: {p:.1f}°  Pelvic Rotation: {r:.1f}°",
-                "joint_rom_heading": "Joint ROM Summary (Whole Trial)",
-                "joint_col": "Joint", "rom_col": "ROM (deg)",
-                "phase_stats_heading": "Phase Statistics (Min/Max/Mean/Std/ROM)",
+                "max_hip": "Hip flexion: peak angle (°)",
+                "base_hip": "Hip flexion: standing angle (°)",
+                "exc_hip": "Hip flexion: excursion from standing (°)",
+                "max_knee": "Knee flexion: peak angle (°)",
+                "base_knee": "Knee flexion: standing angle (°)",
+                "exc_knee": "Knee flexion: excursion from standing (°)",
+                "max_ankle": "Ankle dorsiflexion: peak angle (°)",
+                "base_ankle": "Ankle dorsiflexion: standing angle (°)",
+                "exc_ankle": "Ankle dorsiflexion: excursion from standing (°)",
+                "key_metrics_note": "Peak = maximum across all reps. Standing angle = mean of standing frames. Excursion = peak − standing angle.",
+                "compensation_line": "Trunk/pelvic compensation (max deviation from standing)  Lumbar extension: {l:.1f}°  Pelvic tilt: {p:.1f}°  Pelvic rotation: {r:.1f}°",
+                "joint_rom_heading": "Joint Excursion Summary (from standing)",
+                "joint_col": "Joint", "asym_col": "Asymmetry (%)",
+                "timeseries_heading": "Joint Angle Time Series (phases shaded)",
+                "phase_stats_heading": "Phase Statistics",
+                "phase_stats_note": "Descending, Bottom and Ascending are calculated per rep and averaged over {n} reps. Standing uses all standing frames.",
                 "phase_label": "Phase",
+                "duration_label": "Duration",
                 "ps_variable_col": "Variable",
                 "ps_min_col": "Min",
                 "ps_max_col": "Max",
                 "ps_mean_col": "Mean",
-                "ps_std_col": "Std",
+                "ps_std_col": "SD",
                 "ps_rom_col": "ROM (deg)",
-                "symmetry_heading": "Symmetry Analysis",
-                "phase_col": "Phase", "right_rom_col": "Right_ROM", "left_rom_col": "Left_ROM", "asym_col": "Asymmetry_%",
-                "max_avg_label": "{joint}  (Max: {mx:.1f}% / Avg: {avg:.1f}%)",
-                "asym_by_phase_title": "{joint} ROM Asymmetry by Phase",
-                "threshold_label": "15% Threshold",
+                "ps_start_col": "Start",
+                "ps_end_col": "End",
+                "ps_vel_col": "Peak ang. vel. (°/s)",
+                "rep_heading": "Rep-by-Rep Comparison",
+                "rep_cols": ["Rep", "Descent (s)", "Bottom (s)", "Ascent (s)", "Depth (cm)",
+                             "Hip R", "Hip L", "Knee R", "Knee L", "Lumbar dev."],
+                "rep_mean_sd": "Mean±SD",
+                "rep_note": "Hip and knee values are peak angles per rep (°). Lumbar dev. = max deviation from standing (°).",
+                "symmetry_heading": "Symmetry Analysis (ROM by phase)",
+                "phase_col": "Phase", "right_rom_col": "Right ROM", "left_rom_col": "Left ROM", "asym_pct_col": "Asymmetry (%)",
+                "max_avg_label": "{joint}  (Max: {mx} / Avg: {avg})",
+                "asym_na": "— (ROM<5°)",
+                "asym_note": "Asymmetry (%) = |R − L| / larger side × 100. Phases where both sides move less than 5° are not evaluated, because the percentage becomes inflated.",
                 "healthy_rom_heading": "Healthy ROM Comparison",
-                "difference_pct_label": "Difference (%)",
+                "hr_cols": ["Variable", "Value (°)", "Ref. min", "Ref. max", "Outside by (°)", "Out of range"],
+                "yes": "Yes",
+                "healthy_note": "Joints = excursion from standing; trunk/pelvis = max deviation from standing. The 0–10° trunk/pelvis reference is provisional.",
                 "clinical_findings_heading": "Clinical Findings",
                 "no_findings": "No major abnormalities detected.",
-                "asym_finding": "{joint} ROM asymmetry exceeds 15% ({v:.1f}%).",
-                "range_finding": "{var} ROM outside healthy range.",
+                "asym_finding": "{joint} excursion asymmetry exceeds 15% ({v:.1f}%).",
+                "range_finding": "{var}: {v:.1f}° — {d:.1f}° {dir} the reference range.",
+                "below": "below", "above": "above",
                 "clinical_impression_heading": "Clinical Impression",
-                "no_comment": "(No comment entered)",
+                "auto_draft_prefix": "[Auto-generated draft — not yet reviewed by the examiner]",
                 "movement_score_heading": "Movement Score",
                 "overall_score_label": "OVERALL SCORE: {s} / 100",
                 "feature_col": "Feature", "value_col": "Value",
@@ -2372,15 +2240,16 @@ with tab8:
         styles = getSampleStyleSheet()
         title_style = ParagraphStyle(
             "TitleJP", parent=styles["Title"],
-            fontName="HeiseiKakuGo-W5", fontSize=18
+            fontName=FONT_JP, fontSize=18
         )
         heading_style = ParagraphStyle(
             "HeadingJP", parent=styles["Heading2"],
-            fontName="HeiseiKakuGo-W5", spaceBefore=12, spaceAfter=6
+            fontName=FONT_JP, spaceBefore=12, spaceAfter=6
         )
         normal_style = ParagraphStyle(
             "NormalJP", parent=styles["Normal"],
-            fontName="HeiseiKakuGo-W5", fontSize=9
+            fontName=FONT_JP, fontSize=9,
+            wordWrap="CJK" if lang_code == "ja" else None
         )
         # ---- Overall Score用ハイライトスタイル（コンパクト版） ----
         if overall_score >= 80:
@@ -2392,7 +2261,7 @@ with tab8:
         score_style = ParagraphStyle(
             "ScoreStyle",
             parent=styles["Normal"],
-            fontName="HeiseiKakuGo-W5",
+            fontName=FONT_JP,
             fontSize=16,
             leading=20,
             textColor=colors.white,
@@ -2407,7 +2276,7 @@ with tab8:
             ("BACKGROUND", (0, 0), (-1, 0), colors.darkblue),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-            ("FONTNAME", (0, 0), (-1, -1), "HeiseiKakuGo-W5"),
+            ("FONTNAME", (0, 0), (-1, -1), FONT_JP),
             ("FONTSIZE", (0, 0), (-1, -1), 8),
         ])
         colors_phase_pdf = {
@@ -2428,48 +2297,74 @@ with tab8:
         elements.append(Paragraph(info_text, normal_style))
         elements.append(
             Paragraph(
-                LB["event_info"].format(b=bottom_idx, s=standing_idx),
+                LB["event_info"].format(n=n_reps, b=bottom_idx / FS, s=standing_idx / FS),
                 normal_style
             )
         )
         elements.append(Spacer(1, 12))
+        # ---- helpers ----
+        def fmt_num(value, digits=1):
+            return f"{value:.{digits}f}" if pd.notna(value) else "-"
+
+        def fmt_asym(value):
+            return f"{value:.1f}" if pd.notna(value) else LB["asym_na"]
+
+        def style_with(*extra):
+            return TableStyle(list(TABLE_STYLE.getCommands()) + list(extra))
+
+        t_sec = df_phase.index.to_numpy() / FS
+        shade_colors = {"Descending": "orange", "Bottom": "red", "Ascending": "limegreen"}
+
+        def shade_phases(ax_):
+            for r in reps:
+                ax_.axvspan(r["descent_start"] / FS, r["bottom_start"] / FS,
+                            color=shade_colors["Descending"], alpha=0.10, lw=0)
+                ax_.axvspan(r["bottom_start"] / FS, (r["bottom_end"] + 1) / FS,
+                            color=shade_colors["Bottom"], alpha=0.14, lw=0)
+                ax_.axvspan((r["bottom_end"] + 1) / FS, r["ascent_end"] / FS,
+                            color=shade_colors["Ascending"], alpha=0.10, lw=0)
+
         # ---- Squat Phase Detection Plot ----
         elements.append(Paragraph(LB["phase_detection_heading"], heading_style))
         pdf_phase_fig, pdf_phase_ax = plt.subplots(figsize=(10, 4))
-        pdf_phase_ax.plot(
-            df_phase.index, df_phase["pelvis_ty"],
-            color="black", linewidth=1, alpha=0.4
-        )
+        pelvis_vals = df_phase["pelvis_ty"].to_numpy()
+        pdf_phase_ax.plot(t_sec, pelvis_vals, color="black", linewidth=1, alpha=0.4)
         for phase in phase_order:
-            idx = df_phase["Phase"] == phase
+            idx = (df_phase["Phase"] == phase).to_numpy()
             pdf_phase_ax.scatter(
-                df_phase.index[idx],
-                df_phase["pelvis_ty"][idx],
-                c=colors_phase_pdf[phase],
-                s=8,
-                label=phase
+                t_sec[idx], pelvis_vals[idx],
+                c=colors_phase_pdf[phase], s=8, label=phase
             )
-        pdf_phase_ax.axvline(bottom_idx, color="red", linestyle="--", linewidth=1)
-        pdf_phase_ax.axvline(standing_idx, color="dodgerblue", linestyle="--", linewidth=1)
+        for r in reps:
+            pdf_phase_ax.annotate(
+                f"Rep {r['rep']}", (r["bottom"] / FS, pelvis_vals[r["bottom"]]),
+                textcoords="offset points", xytext=(0, -14), ha="center", fontsize=8
+            )
+        pdf_phase_ax.margins(y=0.18)
         pdf_phase_ax.set_title("Phase Detection Plot")
-        pdf_phase_ax.set_xlabel("Frame")
+        pdf_phase_ax.set_xlabel("Time (s)")
         pdf_phase_ax.set_ylabel("Pelvis Vertical Position (m)")
-        pdf_phase_ax.legend(fontsize=8)
+        pdf_phase_ax.legend(fontsize=8, loc="upper right")
         pdf_phase_ax.grid(alpha=0.3)
         elements.append(fig_to_rl_image(pdf_phase_fig, width_cm=16))
         elements.append(Spacer(1, 12))
-        # ---- Key Metrics ----
+
+        # ---- Key Metrics（最大角度・立位時の角度・立位からの可動量） ----
         elements.append(Paragraph(LB["key_metrics_heading"], heading_style))
-        key_metrics_data = [
-            [LB["metric_col"], LB["right_col"], LB["left_col"]],
-            [LB["max_hip"], f"{max_hip_flexion_r:.1f}", f"{max_hip_flexion_l:.1f}"],
-            [LB["max_knee"], f"{max_knee_flexion_r:.1f}", f"{max_knee_flexion_l:.1f}"],
-            [LB["max_ankle"], f"{max_ankle_flexion_r:.1f}", f"{max_ankle_flexion_l:.1f}"],
-        ]
+        key_metrics_data = [[LB["metric_col"], LB["right_col"], LB["left_col"]]]
+        for jkey, (rv, lv) in zip(["hip", "knee", "ankle"], JOINT_PAIRS.values()):
+            key_metrics_data.append([LB[f"max_{jkey}"], fmt_num(df_phase[rv].max()), fmt_num(df_phase[lv].max())])
+            key_metrics_data.append([LB[f"base_{jkey}"], fmt_num(standing_baselines[rv]), fmt_num(standing_baselines[lv])])
+            key_metrics_data.append([LB[f"exc_{jkey}"], fmt_num(joint_excursions[rv]), fmt_num(joint_excursions[lv])])
         key_metrics_table = Table(key_metrics_data, hAlign="LEFT")
-        key_metrics_table.setStyle(TABLE_STYLE)
+        key_metrics_table.setStyle(style_with(
+            ("BACKGROUND", (0, 4), (-1, 6), colors.HexColor("#F1F4F9")),
+            ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
+        ))
         elements.append(key_metrics_table)
-        elements.append(Spacer(1, 6))
+        elements.append(Spacer(1, 4))
+        elements.append(Paragraph(LB["key_metrics_note"], normal_style))
+        elements.append(Spacer(1, 4))
         elements.append(Paragraph(
             LB["compensation_line"].format(
                 l=lumbar_compensation, p=pelvic_compensation, r=pelvic_rotation_rom
@@ -2477,34 +2372,59 @@ with tab8:
             normal_style
         ))
         elements.append(Spacer(1, 12))
-        # ---- Joint ROM Summary (試技全体でのROM。フェーズ別ではない) ----
+
+        # ---- Joint Excursion Summary（左右とも表示） ----
         elements.append(Paragraph(LB["joint_rom_heading"], heading_style))
-        rom_joints_pdf = {
-            "Hip": "hip_flexion_r",
-            "Knee": "knee_angle_r",
-            "Ankle": "ankle_angle_r",
-        }
-        rom_summary_rows = [[LB["joint_col"], LB["rom_col"]]]
-        rom_summary_values = []
-        for joint_name, variable in rom_joints_pdf.items():
-            rom_val = df_phase[variable].max() - df_phase[variable].min()
-            rom_summary_values.append(rom_val)
-            rom_summary_rows.append([joint_name, f"{rom_val:.1f}"])
+        rom_summary_rows = [[LB["joint_col"], LB["right_col"], LB["left_col"], LB["asym_col"]]]
+        for joint_name, (rv, lv) in JOINT_PAIRS.items():
+            rom_summary_rows.append([
+                joint_name, fmt_num(joint_excursions[rv]), fmt_num(joint_excursions[lv]),
+                fmt_asym(asymmetry_results.get(joint_name))
+            ])
         rom_summary_table = Table(rom_summary_rows, hAlign="LEFT")
-        rom_summary_table.setStyle(TABLE_STYLE)
+        rom_summary_table.setStyle(style_with(("ALIGN", (1, 1), (-1, -1), "RIGHT")))
         elements.append(rom_summary_table)
-        elements.append(Spacer(1, 6))
-        rom_summary_fig, rom_summary_ax = plt.subplots(figsize=(6, 3))
-        rom_summary_ax.bar(list(rom_joints_pdf.keys()), rom_summary_values, color="royalblue")
-        for i, v in enumerate(rom_summary_values):
-            rom_summary_ax.text(i, v, f"{v:.1f}°", ha="center", va="bottom", fontsize=8)
-        rom_summary_ax.set_ylabel("ROM (deg)")
-        rom_summary_ax.set_title("Joint ROM Summary (Whole Trial)")
-        rom_summary_ax.grid(alpha=0.3, axis="y")
-        elements.append(fig_to_rl_image(rom_summary_fig, width_cm=11))
         elements.append(Spacer(1, 12))
-        # ---- Phase Statistics (Min/Max/Mean/Std/ROM per Phase) ----
+
+        # ---- Joint angle time series with phase shading ----
+        from matplotlib.patches import Patch
+        ts_fig, ts_axes = plt.subplots(4, 1, figsize=(10, 9.5), sharex=True)
+        for ax_ in ts_axes:
+            shade_phases(ax_)
+            ax_.grid(alpha=0.3)
+        ts_specs = [
+            ("Hip Flexion", "hip_flexion_r", "hip_flexion_l"),
+            ("Knee Flexion", "knee_angle_r", "knee_angle_l"),
+            ("Ankle Dorsiflexion", "ankle_angle_r", "ankle_angle_l"),
+        ]
+        for ax_, (ttl, rv, lv) in zip(ts_axes[:3], ts_specs):
+            ax_.plot(t_sec, df_phase[rv], color="#1f4e9c", lw=1.4, label="Right")
+            ax_.plot(t_sec, df_phase[lv], color="#c0392b", lw=1.4, ls="--", label="Left")
+            ax_.set_ylabel("Angle (deg)")
+            ax_.set_title(ttl, fontsize=10, loc="left")
+        ts_axes[3].plot(t_sec, df_phase["lumbar_extension"], color="#6a3d9a", lw=1.4, label="Lumbar extension")
+        ts_axes[3].axhline(standing_baselines["lumbar_extension"], color="gray", ls=":", lw=1.2, label="Standing baseline")
+        ts_axes[3].set_ylabel("Angle (deg)")
+        ts_axes[3].set_title("Lumbar Extension", fontsize=10, loc="left")
+        ts_axes[3].set_xlabel("Time (s)")
+        ts_axes[3].legend(fontsize=8, loc="lower right")
+        phase_handles = [Patch(color=c, alpha=0.3, label=p) for p, c in shade_colors.items()]
+        line_handles, line_labels = ts_axes[0].get_legend_handles_labels()
+        ts_axes[0].legend(line_handles + phase_handles, line_labels + list(shade_colors.keys()),
+                          fontsize=8, loc="upper right", ncol=5)
+        ts_fig.tight_layout()
+        elements.append(KeepTogether([
+            Paragraph(LB["timeseries_heading"], heading_style),
+            fig_to_rl_image(ts_fig, width_cm=17),
+        ]))
+        elements.append(Spacer(1, 12))
+
+        # ---- Phase Statistics ----
+        #   静止局面（Standing / Bottom）: 平均・標準偏差・最小・最大
+        #   動的局面（Descending / Ascending）: 開始・終了角度・ROM・最大角速度
         elements.append(Paragraph(LB["phase_stats_heading"], heading_style))
+        elements.append(Paragraph(LB["phase_stats_note"].format(n=n_reps), normal_style))
+        elements.append(Spacer(1, 4))
         phase_stats_variables = {
             "Hip Flexion (R)": "hip_flexion_r",
             "Hip Flexion (L)": "hip_flexion_l",
@@ -2517,83 +2437,142 @@ with tab8:
             "Lumbar Extension": "lumbar_extension",
         }
         for phase in phase_order:
-            elements.append(Paragraph(
-                f"{LB['phase_label']}: {phase}",
-                normal_style
-            ))
-            phase_stats_rows = [[
-                LB["ps_variable_col"], LB["ps_min_col"], LB["ps_max_col"],
-                LB["ps_mean_col"], LB["ps_std_col"], LB["ps_rom_col"]
-            ]]
-            for stat_label, variable in phase_stats_variables.items():
-                var_row = phase_summary_df[phase_summary_df["Variable"] == variable]
-                if len(var_row) == 0:
-                    continue
-                min_v = var_row[f"{phase}_Min"].iloc[0]
-                max_v = var_row[f"{phase}_Max"].iloc[0]
-                mean_v = var_row[f"{phase}_Mean"].iloc[0]
-                std_v = var_row[f"{phase}_Std"].iloc[0]
-                rom_v = var_row[f"{phase}_ROM"].iloc[0]
-                phase_stats_rows.append([
-                    stat_label,
-                    f"{min_v:.1f}" if pd.notna(min_v) else "-",
-                    f"{max_v:.1f}" if pd.notna(max_v) else "-",
-                    f"{mean_v:.1f}" if pd.notna(mean_v) else "-",
-                    f"{std_v:.1f}" if pd.notna(std_v) else "-",
-                    f"{rom_v:.1f}" if pd.notna(rom_v) else "-",
-                ])
+            ph_rows = rep_phase_df[rep_phase_df["Phase"] == phase]
+            title = f"{LB['phase_label']}: {phase}"
+            if phase != "Standing":
+                durations = ph_rows.loc[ph_rows["Variable"] == "hip_flexion_r", "Duration_s"]
+                if len(durations):
+                    sd = durations.std() if len(durations) > 1 else 0.0
+                    title += f"　｜　{LB['duration_label']}: {durations.mean():.2f} ± {sd:.2f} s"
+            elements.append(Paragraph(title, normal_style))
+
+            if phase in STATIC_PHASES:
+                phase_stats_rows = [[
+                    LB["ps_variable_col"], LB["ps_mean_col"], LB["ps_std_col"],
+                    LB["ps_min_col"], LB["ps_max_col"]
+                ]]
+                for stat_label, variable in phase_stats_variables.items():
+                    var_row = phase_summary_df[phase_summary_df["Variable"] == variable]
+                    if len(var_row) == 0:
+                        continue
+                    phase_stats_rows.append([stat_label] + [
+                        fmt_num(var_row[f"{phase}_{s}"].iloc[0]) for s in ["Mean", "Std", "Min", "Max"]
+                    ])
+            else:
+                phase_stats_rows = [[
+                    LB["ps_variable_col"], LB["ps_start_col"], LB["ps_end_col"],
+                    LB["ps_rom_col"], LB["ps_vel_col"]
+                ]]
+                for stat_label, variable in phase_stats_variables.items():
+                    v_rows = ph_rows[ph_rows["Variable"] == variable]
+                    if len(v_rows) == 0:
+                        phase_stats_rows.append([stat_label, "-", "-", "-", "-"])
+                        continue
+                    phase_stats_rows.append([
+                        stat_label,
+                        fmt_num(v_rows["Start"].mean()),
+                        fmt_num(v_rows["End"].mean()),
+                        fmt_num(v_rows["ROM"].mean()),
+                        fmt_num(v_rows["PeakVel"].mean(), 0),
+                    ])
             phase_stats_table = Table(phase_stats_rows, hAlign="LEFT")
-            phase_stats_table.setStyle(TABLE_STYLE)
+            phase_stats_table.setStyle(style_with(("ALIGN", (1, 1), (-1, -1), "RIGHT")))
             elements.append(phase_stats_table)
             elements.append(Spacer(1, 8))
         elements.append(Spacer(1, 4))
+
+        # ---- Rep-by-rep comparison ----
+        if len(rep_summary_df):
+            elements.append(Paragraph(LB["rep_heading"], heading_style))
+            rep_keys = ["Rep", "Descent_s", "Bottom_s", "Ascent_s", "Depth_cm",
+                        "Hip_R_peak", "Hip_L_peak", "Knee_R_peak", "Knee_L_peak", "Lumbar_dev"]
+            rep_digits = [0, 2, 2, 2, 1, 1, 1, 1, 1, 1]
+            rep_rows = [LB["rep_cols"]]
+            for _, rrow in rep_summary_df.iterrows():
+                rep_rows.append([
+                    fmt_num(rrow.get(k, np.nan), d) for k, d in zip(rep_keys, rep_digits)
+                ])
+            if len(rep_summary_df) >= 2:
+                mean_sd = [LB["rep_mean_sd"]]
+                for k, d in zip(rep_keys[1:], rep_digits[1:]):
+                    col = rep_summary_df[k] if k in rep_summary_df.columns else pd.Series(dtype=float)
+                    mean_sd.append(f"{col.mean():.{d}f}±{col.std():.{d}f}" if len(col) else "-")
+                rep_rows.append(mean_sd)
+            rep_table = Table(rep_rows, hAlign="LEFT")
+            rep_style_extra = [("ALIGN", (1, 1), (-1, -1), "RIGHT")]
+            if len(rep_summary_df) >= 2:
+                rep_style_extra.append(("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F1F4F9")))
+            rep_table.setStyle(style_with(*rep_style_extra))
+            elements.append(rep_table)
+            elements.append(Spacer(1, 4))
+            elements.append(Paragraph(LB["rep_note"], normal_style))
+            elements.append(Spacer(1, 12))
+
         # ---- Symmetry Analysis (表 + グラフ) ----
         elements.append(Paragraph(LB["symmetry_heading"], heading_style))
-        symmetry_joints_pdf = {
-            "Hip": ("hip_flexion_r", "hip_flexion_l"),
-            "Knee": ("knee_angle_r", "knee_angle_l"),
-            "Ankle": ("ankle_angle_r", "ankle_angle_l"),
-        }
+        elements.append(Paragraph(LB["asym_note"], normal_style))
+        elements.append(Spacer(1, 4))
+        symmetry_joints_pdf = JOINT_PAIRS
         for joint_name, (right_var, left_var) in symmetry_joints_pdf.items():
             right_df = phase_summary_df[phase_summary_df["Variable"] == right_var]
             left_df = phase_summary_df[phase_summary_df["Variable"] == left_var]
-            rows = [[LB["phase_col"], LB["right_rom_col"], LB["left_rom_col"], LB["asym_col"]]]
+            rows = [[LB["phase_col"], LB["right_rom_col"], LB["left_rom_col"], LB["asym_pct_col"]]]
             asym_values = []
             for phase in phase_order:
                 right_rom = right_df[f"{phase}_ROM"].iloc[0]
                 left_rom = left_df[f"{phase}_ROM"].iloc[0]
-                asymmetry = 0 if max(right_rom, left_rom) == 0 else (
-                    abs(right_rom - left_rom) / max(right_rom, left_rom) * 100
-                )
+                asymmetry = asym_pct(right_rom, left_rom, ASYM_MIN_ROM)
                 asym_values.append(asymmetry)
-                rows.append([phase, f"{right_rom:.2f}", f"{left_rom:.2f}", f"{asymmetry:.2f}"])
+                rows.append([phase, fmt_num(right_rom, 2), fmt_num(left_rom, 2), fmt_asym(asymmetry)])
+            valid = [a for a in asym_values if pd.notna(a)]
             elements.append(Paragraph(
                 LB["max_avg_label"].format(
-                    joint=joint_name, mx=max(asym_values), avg=np.mean(asym_values)
+                    joint=joint_name,
+                    mx=f"{max(valid):.1f}%" if valid else "-",
+                    avg=f"{np.mean(valid):.1f}%" if valid else "-",
                 ),
                 normal_style
             ))
             joint_table = Table(rows, hAlign="LEFT")
-            joint_table.setStyle(TABLE_STYLE)
+            joint_table.setStyle(style_with(("ALIGN", (1, 1), (-1, -1), "RIGHT")))
             elements.append(joint_table)
             elements.append(Spacer(1, 6))
             sym_fig, sym_ax = plt.subplots(figsize=(6, 3))
-            sym_ax.bar(phase_order, asym_values, color="royalblue")
+            sym_ax.bar(phase_order, [a if pd.notna(a) else 0 for a in asym_values], color="royalblue")
+            for i, a in enumerate(asym_values):
+                if pd.isna(a):
+                    sym_ax.text(i, 0.5, "n/a\n(ROM<5°)", ha="center", va="bottom", fontsize=7, color="gray")
             sym_ax.axhline(15, color="red", linestyle="--", linewidth=1, label="15% Threshold")
+            sym_ax.set_ylim(0, max([20] + [a * 1.15 for a in valid]))
             sym_ax.set_ylabel("Asymmetry (%)")
             sym_ax.set_title(f"{joint_name} ROM Asymmetry by Phase")
             sym_ax.legend(fontsize=8)
             sym_ax.grid(alpha=0.3, axis="y")
             elements.append(fig_to_rl_image(sym_fig, width_cm=11))
             elements.append(Spacer(1, 10))
+
         # ---- Healthy ROM Comparison (表 + グラフ) ----
         elements.append(Paragraph(LB["healthy_rom_heading"], heading_style))
-        hrom_rows = [list(comparison_df.columns)]
+        hrom_rows = [LB["hr_cols"]]
         for _, row in comparison_df.iterrows():
-            hrom_rows.append([str(v) for v in row.tolist()])
+            dev = row["Deviation_deg"]
+            hrom_rows.append([
+                row["Variable"],
+                fmt_num(row["Subject_ROM"]),
+                f"{row['Healthy_Min']:.0f}",
+                f"{row['Healthy_Max']:.0f}",
+                f"{dev:+.1f}" if dev != 0 else "0.0",
+                LB["yes"] if row["Out_of_Range"] else "-",
+            ])
         hrom_table = Table(hrom_rows, hAlign="LEFT")
-        hrom_table.setStyle(TABLE_STYLE)
+        hrom_extra = [("ALIGN", (1, 1), (-1, -1), "RIGHT")]
+        for i, (_, row) in enumerate(comparison_df.iterrows(), start=1):
+            if row["Out_of_Range"]:
+                hrom_extra.append(("TEXTCOLOR", (4, i), (5, i), colors.HexColor("#C0392B")))
+        hrom_table.setStyle(style_with(*hrom_extra))
         elements.append(hrom_table)
+        elements.append(Spacer(1, 4))
+        elements.append(Paragraph(LB["healthy_note"], normal_style))
         elements.append(Spacer(1, 8))
         hrom_fig, hrom_ax = plt.subplots(figsize=(10, 4))
         bar_colors_pdf = [
@@ -2602,41 +2581,50 @@ with tab8:
         ]
         hrom_ax.bar(
             comparison_df["Variable"],
-            comparison_df["ROM_Difference_%"],
+            comparison_df["Deviation_deg"],
             color=bar_colors_pdf
         )
         hrom_ax.axhline(0, color="black", linestyle="--", linewidth=1)
-        hrom_ax.set_ylabel("Difference (%)")
-        hrom_ax.set_title("Healthy ROM Comparison")
+        hrom_ax.set_ylabel("Outside reference range (deg)")
+        hrom_ax.set_title("Healthy ROM Comparison (0 = within range)")
         plt.setp(hrom_ax.get_xticklabels(), rotation=45, ha="right", fontsize=8)
         hrom_ax.grid(alpha=0.3, axis="y")
         elements.append(fig_to_rl_image(hrom_fig, width_cm=16))
         elements.append(Spacer(1, 12))
+
         # ---- Clinical Findings ----
         elements.append(Paragraph(LB["clinical_findings_heading"], heading_style))
         pdf_findings = []
         for joint_name in symmetry_joints_pdf.keys():
-            asym_value = asymmetry_results.get(joint_name, 0)
-            if asym_value > 15:
+            asym_value = asymmetry_results.get(joint_name, np.nan)
+            if pd.notna(asym_value) and asym_value > 15:
                 pdf_findings.append(LB["asym_finding"].format(joint=joint_name, v=asym_value))
         for _, row in comparison_df.iterrows():
             if row["Out_of_Range"]:
-                pdf_findings.append(LB["range_finding"].format(var=row["Variable"]))
+                pdf_findings.append(LB["range_finding"].format(
+                    var=row["Variable"], v=row["Subject_ROM"], d=abs(row["Deviation_deg"]),
+                    dir=LB["below"] if row["Deviation_deg"] < 0 else LB["above"]
+                ))
         if len(pdf_findings) == 0:
             elements.append(Paragraph(LB["no_findings"], normal_style))
         else:
             for item in pdf_findings:
-                elements.append(Paragraph(f"・{item}", normal_style))
+                elements.append(Paragraph(f"・{escape(item)}", normal_style))
         elements.append(Spacer(1, 12))
-        # ---- Clinical Impression（検者記入欄） ----
+
+        # ---- Clinical Impression（検者記入欄。空欄なら自動生成の下書きを明示して挿入） ----
         elements.append(Paragraph(LB["clinical_impression_heading"], heading_style))
-        comment_text = (
-            escape(clinical_comment).replace("\n", "<br/>")
-            if clinical_comment.strip()
-            else LB["no_comment"]
-        )
+        if clinical_comment.strip():
+            comment_text = escape(clinical_comment).replace("\n", "<br/>")
+        else:
+            draft_text = gen_clinical_comment(lang_code, overall_score, squat_details)
+            comment_text = (
+                f"<b>{LB['auto_draft_prefix']}</b><br/>"
+                + escape(draft_text).replace("\n", "<br/>")
+            )
         elements.append(Paragraph(comment_text, normal_style))
         elements.append(Spacer(1, 12))
+
         # ---- Movement Score（ハイライト表示・コンパクト） ----
         elements.append(Paragraph(LB["movement_score_heading"], heading_style))
         elements.append(Paragraph(
@@ -2647,7 +2635,7 @@ with tab8:
         for _, row in feature_df.iterrows():
             feature_rows.append([str(row["Feature"]), str(row["Value"])])
         feature_table = Table(feature_rows, hAlign="LEFT")
-        feature_table.setStyle(TABLE_STYLE)
+        feature_table.setStyle(style_with(("ALIGN", (1, 1), (-1, -1), "RIGHT")))
         elements.append(feature_table)
         doc.build(elements)
         st.download_button(
@@ -3147,20 +3135,20 @@ with tab9:
  
         # ---- スタイル ----
         c_styles = getSampleStyleSheet()
-        c_title_style = ParagraphStyle("CTitle", parent=c_styles["Title"], fontName="HeiseiKakuGo-W5", fontSize=21, alignment=TA_CENTER, textColor=colors.white, spaceAfter=2)
-        c_subtitle_style = ParagraphStyle("CSubtitle", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=10.5, alignment=TA_CENTER, textColor=colors.white)
-        c_section_style = ParagraphStyle("CSection", parent=c_styles["Heading2"], fontName="HeiseiKakuGo-W5", fontSize=13.5, textColor=colors.HexColor("#263238"), spaceBefore=9, spaceAfter=5)
-        c_lead_style = ParagraphStyle("CLead", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=10.5, leading=16, textColor=colors.HexColor("#263238"), alignment=TA_CENTER, spaceAfter=4)
-        c_body_style = ParagraphStyle("CBody", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=9.6, leading=14.5, textColor=colors.HexColor("#263238"))
-        c_small_muted_style = ParagraphStyle("CSmallMuted", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=8.3, leading=12.5, textColor=colors.HexColor("#607D8B"))
-        c_card_title_style = ParagraphStyle("CCardTitle", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=10.5, textColor=colors.HexColor("#263238"), alignment=TA_CENTER)
-        c_card_status_style = ParagraphStyle("CCardStatus", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=12, alignment=TA_CENTER)
-        c_score_headline_style = ParagraphStyle("CScoreHeadline", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=12.5, alignment=TA_CENTER, textColor=colors.HexColor("#263238"), spaceBefore=8)
-        c_footer_style = ParagraphStyle("CFooter", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=7.8, leading=11.5, textColor=colors.HexColor("#607D8B"), alignment=TA_CENTER)
-        c_page_label_style = ParagraphStyle("CPageLabel", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=8, textColor=colors.HexColor("#607D8B"))
-        c_action_head_style = ParagraphStyle("CActionHead", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=9.3, textColor=colors.white)
-        c_action_body_style = ParagraphStyle("CActionBody", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=9.2, leading=13.5, textColor=colors.HexColor("#263238"))
-        c_action_note_style = ParagraphStyle("CActionNote", parent=c_styles["Normal"], fontName="HeiseiKakuGo-W5", fontSize=8.2, leading=12, textColor=colors.HexColor("#607D8B"))
+        c_title_style = ParagraphStyle("CTitle", parent=c_styles["Title"], fontName=FONT_JP, fontSize=21, alignment=TA_CENTER, textColor=colors.white, spaceAfter=2)
+        c_subtitle_style = ParagraphStyle("CSubtitle", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=10.5, alignment=TA_CENTER, textColor=colors.white)
+        c_section_style = ParagraphStyle("CSection", parent=c_styles["Heading2"], fontName=FONT_JP, fontSize=13.5, textColor=colors.HexColor("#263238"), spaceBefore=9, spaceAfter=5)
+        c_lead_style = ParagraphStyle("CLead", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=10.5, leading=16, textColor=colors.HexColor("#263238"), alignment=TA_CENTER, spaceAfter=4)
+        c_body_style = ParagraphStyle("CBody", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=9.6, leading=14.5, textColor=colors.HexColor("#263238"), wordWrap="CJK" if client_lang_code == "ja" else None)
+        c_small_muted_style = ParagraphStyle("CSmallMuted", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=8.3, leading=12.5, textColor=colors.HexColor("#607D8B"))
+        c_card_title_style = ParagraphStyle("CCardTitle", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=10.5, textColor=colors.HexColor("#263238"), alignment=TA_CENTER)
+        c_card_status_style = ParagraphStyle("CCardStatus", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=12, alignment=TA_CENTER)
+        c_score_headline_style = ParagraphStyle("CScoreHeadline", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=12.5, alignment=TA_CENTER, textColor=colors.HexColor("#263238"), spaceBefore=8)
+        c_footer_style = ParagraphStyle("CFooter", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=7.8, leading=11.5, textColor=colors.HexColor("#607D8B"), alignment=TA_CENTER)
+        c_page_label_style = ParagraphStyle("CPageLabel", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=8, textColor=colors.HexColor("#607D8B"))
+        c_action_head_style = ParagraphStyle("CActionHead", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=9.3, textColor=colors.white)
+        c_action_body_style = ParagraphStyle("CActionBody", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=9.2, leading=13.5, textColor=colors.HexColor("#263238"))
+        c_action_note_style = ParagraphStyle("CActionNote", parent=c_styles["Normal"], fontName=FONT_JP, fontSize=8.2, leading=12, textColor=colors.HexColor("#607D8B"))
  
         LINE_HEX_C = "#CFD8DC"
         BAND_C = colors.HexColor("#0D47A1")
@@ -3368,7 +3356,7 @@ with tab9:
                     ])
                 h_table = Table(h_rows, colWidths=[6 * cm, 3.5 * cm, 5 * cm, 4.5 * cm])
                 h_table.setStyle(TableStyle([
-                    ("FONTNAME", (0, 0), (-1, -1), "HeiseiKakuGo-W5"),
+                    ("FONTNAME", (0, 0), (-1, -1), FONT_JP),
                     ("FONTSIZE", (0, 0), (-1, -1), 9),
                     ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#78909C")),
@@ -3402,7 +3390,7 @@ with tab9:
             action_rows_c.append([freq, Paragraph(what, c_action_body_style), Paragraph(why, c_action_note_style)])
         action_table_c = Table(action_rows_c, colWidths=[3.2 * cm, 8.4 * cm, 7.4 * cm])
         action_table_c.setStyle(TableStyle([
-            ("FONTNAME", (0, 0), (-1, -1), "HeiseiKakuGo-W5"),
+            ("FONTNAME", (0, 0), (-1, -1), FONT_JP),
             ("FONTSIZE", (0, 0), (-1, -1), 9.2),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("ALIGN", (0, 0), (0, -1), "CENTER"),
@@ -3418,10 +3406,10 @@ with tab9:
         elements_c.append(action_table_c)
         elements_c.append(Spacer(1, 0.16 * cm))
  
-        elements_c.append(Paragraph(
+        detail_heading_c = Paragraph(
             "参考：今回の測定値（くわしく知りたい方向け）" if client_lang_code == "ja" else "Reference: Measured Values (For Those Who Want Detail)",
             c_section_style
-        ))
+        )
         if client_lang_code == "ja":
             detail_rows_c = [["項目", "測定値", "備考"]]
         else:
@@ -3436,12 +3424,19 @@ with tab9:
                 return "正常範囲外" if out else "正常範囲内"
             return "Outside reference" if out else "Within reference"
  
-        for var in ["hip_flexion_r", "knee_angle_r", "ankle_angle_r"]:
-            row = comparison_df[comparison_df["Variable"] == var]
-            if len(row) == 0:
+        # 左右を1行にまとめて表示（立位からの可動量）
+        for joint_key, (var_r, var_l) in JOINT_PAIRS.items():
+            rows_rl = [comparison_df[comparison_df["Variable"] == v] for v in (var_r, var_l)]
+            if any(len(x) == 0 for x in rows_rl):
                 continue
-            val = row["Subject_ROM"].iloc[0]
-            detail_rows_c.append([JOINT_LABEL[client_lang_code].get(var, var), f"{val:.1f}°", in_range_note(var)])
+            val_r, val_l = (x["Subject_ROM"].iloc[0] for x in rows_rl)
+            if client_lang_code == "ja":
+                label = f"{JOINT_SIMPLE_JA.get(joint_key, joint_key)}（右／左）"
+                note = f"右: {in_range_note(var_r)} ／ 左: {in_range_note(var_l)}"
+            else:
+                label = f"{joint_key} (R / L)"
+                note = f"R: {in_range_note(var_r)} / L: {in_range_note(var_l)}"
+            detail_rows_c.append([label, f"{val_r:.1f}° / {val_l:.1f}°", note])
         detail_rows_c.append([
             JOINT_LABEL[client_lang_code]["lumbar_extension"], f"{lumbar_compensation:.1f}°",
             ("やや大きめ" if lumbar_compensation > 10 else "少なめ") if client_lang_code == "ja" else ("Somewhat large" if lumbar_compensation > 10 else "Small")
@@ -3457,7 +3452,7 @@ with tab9:
  
         detail_table_c = Table(detail_rows_c, colWidths=[6 * cm, 4 * cm, 9 * cm])
         detail_table_c.setStyle(TableStyle([
-            ("FONTNAME", (0, 0), (-1, -1), "HeiseiKakuGo-W5"),
+            ("FONTNAME", (0, 0), (-1, -1), FONT_JP),
             ("FONTSIZE", (0, 0), (-1, -1), 8.5),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#78909C")),
@@ -3467,7 +3462,7 @@ with tab9:
             ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
             ("LEFTPADDING", (0, 0), (-1, -1), 8),
         ]))
-        elements_c.append(detail_table_c)
+        elements_c.append(KeepTogether([detail_heading_c, detail_table_c]))
         elements_c.append(Spacer(1, 0.16 * cm))
  
         elements_c.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor(LINE_HEX_C)))
@@ -3508,7 +3503,7 @@ with tab9:
                 canvas_module.Canvas.save(self)
  
             def _draw_totalized_page_number(self, total_pages):
-                self.setFont("HeiseiKakuGo-W5", 8)
+                self.setFont(FONT_JP, 8)
                 self.setFillColor(colors.HexColor("#607D8B"))
                 self.drawString(1.6 * cm, 1.0 * cm, f"{self._pageNumber} / {total_pages}")
  
