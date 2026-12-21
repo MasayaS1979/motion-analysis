@@ -7,7 +7,7 @@ import io
 from io import BytesIO
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
 from reportlab.lib import colors
-from i18n import t, language_switcher
+from i18n import t, language_switcher, get_lang
 from reportlab.platypus import Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.pagesizes import A4
@@ -1909,6 +1909,7 @@ with tab8:
     lang_choice = st.radio(
         "レポート言語 / Report Language",
         ["日本語", "English"],
+        index=0 if get_lang() == "ja" else 1,
         horizontal=True,
         key="pdf_lang_arm"
     )
@@ -2511,6 +2512,7 @@ with tab9:
     client_lang_choice = st.radio(
         "レポート言語 / Report Language",
         ["日本語", "English"],
+        index=0 if get_lang() == "ja" else 1,
         horizontal=True,
         key="arm_client_lang_radio"
     )
